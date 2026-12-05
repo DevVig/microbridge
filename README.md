@@ -149,7 +149,7 @@ cd apps/microbridge-ui && npm install && npm run dev
 # or: make ui
 ```
 
-Requires stable Rust (see `rust-toolchain.toml`) and, for Node adapters / UI, Node ≥ 20. macOS and Linux today; Windows (named pipes) is on the roadmap.
+Requires stable Rust (see `rust-toolchain.toml`). Node adapters require Node 20 or newer. For the UI, use Node 20.19+ in the 20.x series or Node 22.12 or newer. Microbridge currently supports macOS and Linux. Windows named pipes are on the roadmap.
 
 ## Contributing
 
