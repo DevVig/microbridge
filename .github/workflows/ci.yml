@@ -26,25 +26,26 @@ jobs:
           persist-credentials: false
       - id: filter
         name: Detect Rust, Tauri, or macOS-relevant path changes
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             echo "macos=true" >> "$GITHUB_OUTPUT"
-            echo "Running macOS rust (${{ github.event_name }} to ${{ github.ref_name }})"
             exit 0
           fi
-          base="${{ github.event.pull_request.base.sha }}"
-          head="${{ github.sha }}"
-          echo "Changed files vs ${base}:"
-          git diff --name-only "${base}...${head}"
-          # rust workspace, toolchain, Tauri native project, and this workflow.
-          if git diff --name-only "${base}...${head}" | grep -E -q \
-            '^(Cargo\.(toml|lock)|rust-toolchain\.toml|rustfmt\.toml|clippy\.toml|crates/|apps/microbridge-ui/src-tauri/|\.github/workflows/ci\.yml|\.cargo/)'; then
-            echo "macos=true" >> "$GITHUB_OUTPUT"
-            echo "Running macOS rust: Rust, Tauri, or macOS-relevant paths changed"
-          else
+
+          if git diff --quiet --no-renames "${PR_BASE_SHA}...${GITHUB_SHA}" -- \
+              Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml .rustfmt.toml \
+              clippy.toml .clippy.toml crates/ apps/microbridge-ui/src-tauri/ \
+              .github/workflows/ci.yml .cargo/; then
             echo "macos=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping macOS rust: no Rust, Tauri, or macOS-relevant path changes"
+          else
+            status=$?
+            if [[ "$status" != 1 ]]; then
+              exit "$status"
+            fi
+            echo "macos=true" >> "$GITHUB_OUTPUT"
           fi
 
   rust:
@@ -69,34 +70,24 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-  # Required check name is rust (macos-latest). Do not skip this job: a skipped
-  # required check blocks merge. Run the real macOS work only when changes.macos
-  # is true (push to main, or a PR that touches Rust/Tauri/macOS-relevant paths);
-  # otherwise report success from ubuntu-latest.
+  # GitHub accepts a conditionally skipped job as a required check. Skip
+  # only when the filter succeeded and proved the PR has no relevant changes.
   rust-macos:
     name: rust (macos-latest)
     needs: changes
-    runs-on: ${{ needs.changes.outputs.macos == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.macos != 'false') }}
+    runs-on: macos-latest
     steps:
-      - name: Skip macOS rust (no relevant path changes)
-        if: needs.changes.outputs.macos != 'true'
-        run: echo "Skipping macOS rust checks; no Rust, Tauri, or macOS-relevant path changes."
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.macos == 'true'
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.macos == 'true'
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.macos == 'true'
-      - if: needs.changes.outputs.macos == 'true'
-        run: cargo fmt --all --check
-      - if: needs.changes.outputs.macos == 'true'
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - if: needs.changes.outputs.macos == 'true'
-        run: cargo test --workspace
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
 
   ui:
     name: ui
