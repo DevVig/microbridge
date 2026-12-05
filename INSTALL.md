@@ -58,7 +58,7 @@ Governance / why this path: [docs/governance.md](docs/governance.md).
 | Piece | Need |
 |---|---|
 | macOS (Homebrew) | Homebrew + **Xcode Command Line Tools** (`xcode-select --install`); Rust + Node pulled in as **build** deps (builds `.app` + daemon) |
-| From source | Rust stable, Node ≥ 20; macOS also needs Xcode CLT for the `.app` |
+| From source | Rust stable. UI builds require Node 20.19+ in the 20.x series or Node 22.12+ and Xcode CLT on macOS. |
 | Hardware LEDs/keys | Codex Micro over USB-C or Bluetooth; claim it from the popover, the menu-bar icon’s right-click menu, or **Settings → Device** (`MICROBRIDGE_HID_CLAIM=1` remains a developer override) |
 
 ## From source (developers)
