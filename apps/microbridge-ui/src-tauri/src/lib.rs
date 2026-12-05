@@ -2113,12 +2113,9 @@ impl ControllerView {
 /// Without this a user could pin an IDE that has no way to report a session and
 /// see nothing happen.
 fn ide_has_enabled_provider(snapshot: &Snapshot, providers: &[&str]) -> bool {
-    providers.iter().any(|provider| {
-        snapshot
-            .config
-            .adapters
-            .get(*provider)
-            .is_some_and(|preference| preference.enabled)
+    snapshot.adapters.iter().any(|adapter| {
+        providers.contains(&adapter.id.as_str())
+            && adapter.state != mb_protocol::AdapterConnectionState::Disabled
     })
 }
 

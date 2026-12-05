@@ -230,7 +230,9 @@ Because the lock is on the IDE *family*, it spans every harness feeding that IDE
 
 A live `controlling_ide` scopes `focused_app` to the pinned family instead of the
 focused/frontmost app. The other modes are untouched: `pinned` and `custom` are
-explicit per-session intent, and `most_recent` is deliberately cross-app.
+explicit per-session assignments, and `most_recent` is deliberately cross-app.
+Keys outside the live controlling IDE can display status. Pressing them does
+not move focus or open an app while the controller is pinned.
 
 Command keys always route to the single focused session.
 

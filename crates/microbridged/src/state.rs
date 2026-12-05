@@ -812,14 +812,10 @@ impl DaemonState {
                 if let Some(slot) = self.last_agent_key_press.get_mut(index) {
                     *slot = if double { None } else { Some(now) };
                 }
-                let _ = self.focus_agent_key(index);
-                if double {
-                    self.handle_device_action(Action::OpenFocusedThread);
-                }
+                let _ = self.activate_agent_key(index, double);
             }
             DeviceInput::AgentKeyDoublePress { index } => {
-                let _ = self.focus_agent_key(index);
-                self.handle_device_action(Action::OpenFocusedThread);
+                let _ = self.activate_agent_key(index, true);
             }
             DeviceInput::Approve => self.handle_device_action(Action::Approve),
             DeviceInput::Reject => self.handle_device_action(Action::Reject),
@@ -962,10 +958,22 @@ impl DaemonState {
 
     pub fn focus_agent_key(&mut self, index: usize) -> Result<String, String> {
         let keys = self.registry.agent_key_ids(&self.config);
-        let id = keys
+        let session = keys
             .get(index)
-            .and_then(Clone::clone)
+            .and_then(Option::as_ref)
+            .and_then(|id| self.registry.sessions.get(id))
             .ok_or_else(|| format!("Agent Key {} is not assigned to a live thread.", index + 1))?;
+        if self
+            .registry
+            .active_controller(&self.config)
+            .is_some_and(|controller| app_family(&session.app) != controller)
+        {
+            return Err(format!(
+                "Agent Key {} is outside the controlling IDE.",
+                index + 1
+            ));
+        }
+        let id = session.id.clone();
         let prev = self.registry.focused.clone();
         self.registry.focused = Some(id.clone());
         self.after_bus_change(prev);
@@ -1644,6 +1652,58 @@ mod tests {
         );
         state.expire_leased_sessions();
         assert!(!state.registry.sessions.contains_key("cursor:one"));
+    }
+
+    #[test]
+    fn cross_app_agent_keys_cannot_move_or_open_focus_away_from_the_live_controller() {
+        let mut state = state();
+        state.config.controlling_ide = Some("cursor".into());
+        state.config.key_source = mb_protocol::KeySource::MostRecent;
+        state.config.adapters.get_mut("cursor").unwrap().enabled = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state
+            .register_adapter(
+                42,
+                "cursor".into(),
+                Some("test".into()),
+                AdapterCapabilities {
+                    focus_open: true,
+                    ..AdapterCapabilities::lifecycle_only()
+                },
+                tx,
+            )
+            .unwrap();
+        state.upsert_session(session("cursor:one", AgentState::Working), 42);
+        state.upsert_session(
+            SessionStatus {
+                app: "Claude Code".into(),
+                updated_at_ms: 2,
+                ..session("claude:one", AgentState::Working)
+            },
+            0,
+        );
+
+        assert_eq!(
+            state.snapshot().agent_key_session_ids[0].as_deref(),
+            Some("claude:one")
+        );
+        state.handle_device_input(mb_device::DeviceInput::AgentKeyPress { index: 0 });
+        state.handle_device_input(mb_device::DeviceInput::AgentKeyDoublePress { index: 0 });
+        assert!(state.activate_agent_key(0, true).is_err());
+        assert_eq!(
+            state.snapshot().focused_session_id.as_deref(),
+            Some("cursor:one")
+        );
+        assert!(rx.try_recv().is_err());
+
+        state.handle_device_input(mb_device::DeviceInput::AgentKeyDoublePress { index: 1 });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerMessage::Action {
+                session_id,
+                action: Action::OpenFocusedThread,
+            }) if session_id == "cursor:one"
+        ));
     }
 
     #[test]
