@@ -29,6 +29,29 @@ const KEYCHAIN_ACCOUNT: &str = "paired-environment";
 /// accepted — T3 ships nightlies with the same shell/dispatch surface.
 const SUPPORTED_SERVER_VERSIONS: &[&str] = &["0.0.28", "0.0.29"];
 const PINNED_CONTRACT_COMMIT: &str = "5d34f9ff235115d43a6cb4b4561d10badf218b87";
+/// The shell contract verified against upstream tag v0.1.14-nightly.20261204.5734.
+const V2_SERVER_VERSION: &str = "0.1.14-nightly.20261204.5734";
+const V2_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
+const V2_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Contract {
+    Legacy,
+    V2Shell,
+}
+
+impl Contract {
+    fn capabilities(self) -> AdapterCapabilities {
+        match self {
+            Self::Legacy => capabilities(),
+            Self::V2Shell => AdapterCapabilities::lifecycle_only(),
+        }
+    }
+}
+/// How long to wait before re-reading the Keychain while unpaired. Short enough
+/// that pairing feels immediate, long enough not to poll a secure store on the
+/// adapter's normal tick.
+const UNPAIRED_RECHECK: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct T3Credential {
@@ -46,6 +69,45 @@ struct TokenResponse {
 struct EnvironmentDescriptor {
     server_version: String,
     environment_id: String,
+    orchestration_protocol_version: Option<u32>,
+    /// Feature flags the environment advertises for its own build. Absent on
+    /// older servers, hence `default`.
+    #[serde(default)]
+    capabilities: EnvironmentCapabilities,
+}
+
+impl EnvironmentDescriptor {
+    fn contract(&self) -> Option<Contract> {
+        if self.server_version == V2_SERVER_VERSION
+            && self.orchestration_protocol_version == Some(2)
+        {
+            Some(Contract::V2Shell)
+        } else if legacy_version_is_supported(&self.server_version) {
+            Some(Contract::Legacy)
+        } else {
+            None
+        }
+    }
+}
+
+/// What the paired environment says it supports.
+///
+/// Read so Microbridge advertises what *this* environment can do rather than
+/// what the pinned contract version could do in general — a nightly can gain or
+/// lose a surface without the base version moving.
+///
+/// Unknown keys are ignored, so new flags are additive.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct EnvironmentCapabilities {
+    /// `thread.settle` / `thread.unsettle` are accepted.
+    thread_settlement: bool,
+    /// `thread.snooze` / `thread.unsnooze` are accepted.
+    thread_snooze: bool,
+    /// The environment exposes a cheap liveness probe.
+    connection_probe: bool,
+    /// Threads carry repository identity.
+    repository_identity: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +127,65 @@ struct ThreadShell {
     session: Option<T3Session>,
     has_pending_approvals: bool,
     updated_at: String,
+    #[serde(skip)]
+    observed_state: Option<AgentState>,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2ShellSnapshot {
+    threads: Vec<V2ThreadShell>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2ThreadShell {
+    id: String,
+    title: String,
+    status: String,
+    activity_run_status: Option<String>,
+    pending_runtime_request: Option<V2RuntimeRequest>,
+    updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2RuntimeRequest {
+    kind: String,
+}
+
+impl From<V2ThreadShell> for ThreadShell {
+    fn from(thread: V2ThreadShell) -> Self {
+        let has_pending_approvals =
+            thread
+                .pending_runtime_request
+                .as_ref()
+                .is_some_and(|request| {
+                    matches!(
+                        request.kind.as_str(),
+                        "command" | "file-read" | "file-change" | "permission"
+                    )
+                });
+        let observed_state = match thread
+            .activity_run_status
+            .as_deref()
+            .unwrap_or(&thread.status)
+        {
+            "preparing" | "queued" | "starting" => AgentState::Thinking,
+            "running" => AgentState::Working,
+            "completed" => AgentState::Done,
+            "failed" => AgentState::Error,
+            _ => AgentState::Idle,
+        };
+        Self {
+            id: thread.id,
+            title: thread.title,
+            _model_selection: Value::Null,
+            latest_turn: None,
+            session: None,
+            has_pending_approvals,
+            updated_at: thread.updated_at,
+            observed_state: Some(observed_state),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -112,6 +233,17 @@ pub async fn pair(pairing_url: &str) -> Result<T3Credential, String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| error.to_string())?;
+    let descriptor = fetch_descriptor(&client, &base_url).await?;
+    let scope = match descriptor.contract() {
+        Some(Contract::Legacy) => "orchestration:read orchestration:operate review:write",
+        Some(Contract::V2Shell) => "orchestration:read",
+        None => {
+            return Err(format!(
+                "T3 Code server {} is incompatible with this version of Microbridge.",
+                descriptor.server_version
+            ))
+        }
+    };
     let token_url = base_url
         .join("oauth/token")
         .map_err(|error| format!("invalid T3 token endpoint: {error}"))?;
@@ -131,10 +263,7 @@ pub async fn pair(pairing_url: &str) -> Result<T3Credential, String> {
                 "requested_token_type",
                 "urn:ietf:params:oauth:token-type:access_token",
             ),
-            (
-                "scope",
-                "orchestration:read orchestration:operate review:write",
-            ),
+            ("scope", scope),
             ("client_label", "Microbridge"),
             ("client_device_type", "desktop"),
             ("client_os", "macos"),
@@ -232,16 +361,22 @@ pub fn store_credential(_: &T3Credential) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn load_credential() -> Result<T3Credential, String> {
-    let value = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        .map_err(|error| error.to_string())?
-        .get_password()
+fn load_credential() -> Result<Option<T3Credential>, String> {
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
         .map_err(|error| error.to_string())?;
-    serde_json::from_str(&value).map_err(|error| format!("invalid Keychain credential: {error}"))
+    match entry.get_password() {
+        Ok(value) => serde_json::from_str(&value)
+            .map(Some)
+            .map_err(|_| "The stored T3 Code credential has an invalid format.".into()),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(format!(
+            "Could not read the T3 Code credential from Keychain: {error}"
+        )),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn load_credential() -> Result<T3Credential, String> {
+fn load_credential() -> Result<Option<T3Credential>, String> {
     Err("T3 credential storage currently requires macOS Keychain.".into())
 }
 
@@ -269,6 +404,7 @@ pub fn spawn(
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
         {
             Ok(client) => client,
@@ -279,8 +415,9 @@ pub fn spawn(
         };
         let mut runtime = HashMap::<String, RuntimeThread>::new();
         let mut credential: Option<T3Credential> = None;
-        let mut verified_version: Option<String> = None;
+        let mut verified_contract: Option<Contract> = None;
         let mut environment_id: Option<String> = None;
+        let mut environment_capabilities = EnvironmentCapabilities::default();
         let mut was_enabled = false;
         let mut failures = 0u32;
         let mut retry_after = tokio::time::Instant::now();
@@ -295,8 +432,9 @@ pub fn spawn(
                         }
                         was_enabled = false;
                         credential = None;
-                        verified_version = None;
+                        verified_contract = None;
                         environment_id = None;
+                        environment_capabilities = EnvironmentCapabilities::default();
                         runtime.clear();
                         continue;
                     }
@@ -305,37 +443,58 @@ pub fn spawn(
                         continue;
                     }
                     if credential.is_none() {
-                        credential = load_credential().ok();
-                    }
-                    let Some(active) = credential.as_ref() else { continue };
-                    if verified_version.is_none() {
-                        match fetch_descriptor(&client, active).await {
-                            Ok(descriptor) if contract_is_supported(&descriptor.server_version) => {
-                                verified_version = Some(descriptor.server_version.clone());
-                                environment_id = Some(descriptor.environment_id.clone());
-                                shared.lock().await.set_adapter_version(
-                                    "t3code",
-                                    Some(descriptor.server_version),
-                                );
+                        match load_credential() {
+                            Ok(Some(loaded)) => credential = Some(loaded),
+                            Ok(None) => {
+                                retry_after = tokio::time::Instant::now() + UNPAIRED_RECHECK;
+                                continue;
                             }
-                            Ok(descriptor) => {
+                            Err(error) => {
                                 retry_after = tokio::time::Instant::now() + Duration::from_secs(30);
-                                runtime.clear();
-                                let mut state = shared.lock().await;
-                                state.remove_owner_sessions(T3_OWNER);
-                                state.set_adapter_version("t3code", Some(descriptor.server_version.clone()));
-                                state.set_adapter_runtime(
+                                warn!(%error, "could not load T3 credential");
+                                shared.lock().await.set_adapter_runtime(
                                     "t3code",
-                                    AdapterConnectionState::Incompatible,
+                                    AdapterConnectionState::Error,
                                     AdapterCapabilities::default(),
-                                    format!(
-                                        "T3 Code server {} is incompatible with Microbridge's pinned {} contract ({}). Update Microbridge before reconnecting.",
-                                        descriptor.server_version,
-                                        SUPPORTED_SERVER_VERSIONS.join(" / "),
-                                        &PINNED_CONTRACT_COMMIT[..12],
-                                    ),
+                                    error,
                                 );
                                 continue;
+                            }
+                        }
+                    }
+                    let Some(active) = credential.as_ref() else { continue };
+                    if verified_contract.is_none() {
+                        let descriptor = match Url::parse(&active.http_base_url) {
+                            Ok(base) => fetch_descriptor(&client, &base).await,
+                            Err(error) => Err(error.to_string()),
+                        };
+                        match descriptor {
+                            Ok(descriptor) => {
+                                let contract = descriptor.contract();
+                                let mut state = shared.lock().await;
+                                state.set_adapter_version("t3code", Some(descriptor.server_version.clone()));
+                                if let Some(contract) = contract {
+                                    verified_contract = Some(contract);
+                                    environment_id = Some(descriptor.environment_id);
+                                    environment_capabilities = descriptor.capabilities;
+                                } else {
+                                    retry_after = tokio::time::Instant::now() + Duration::from_secs(30);
+                                    runtime.clear();
+                                    state.remove_owner_sessions(T3_OWNER);
+                                    state.set_adapter_runtime(
+                                        "t3code",
+                                        AdapterConnectionState::Incompatible,
+                                        AdapterCapabilities::default(),
+                                        format!(
+                                            "T3 Code server {} is incompatible. Supported versions are {} (commit {}) and {} with orchestration protocol 2.",
+                                            descriptor.server_version,
+                                            SUPPORTED_SERVER_VERSIONS.join(" / "),
+                                            &PINNED_CONTRACT_COMMIT[..12],
+                                            V2_SERVER_VERSION,
+                                        ),
+                                    );
+                                    continue;
+                                }
                             }
                             Err(error) => {
                                 failures = failures.saturating_add(1);
@@ -352,17 +511,22 @@ pub fn spawn(
                             }
                         }
                     }
-                    match fetch_shell(&client, active).await {
+                    let Some(contract) = verified_contract else { continue };
+                    match fetch_shell(&client, active, contract).await {
                         Ok(snapshot) => {
                             failures = 0;
                             retry_after = tokio::time::Instant::now();
-                            apply_snapshot(&shared, snapshot, &mut runtime).await
+                            if contract == Contract::V2Shell {
+                                retry_after += V2_POLL_INTERVAL;
+                            }
+                            apply_snapshot(&shared, snapshot, &mut runtime, contract, environment_capabilities).await
                         },
                         Err(T3HttpError::Unauthorized) => {
                             let _ = forget_credential();
                             credential = None;
-                            verified_version = None;
+                            verified_contract = None;
                             environment_id = None;
+                            environment_capabilities = EnvironmentCapabilities::default();
                             runtime.clear();
                             let mut state = shared.lock().await;
                             state.remove_owner_sessions(T3_OWNER);
@@ -378,10 +542,12 @@ pub fn spawn(
                             let delay = 1u64 << failures.min(5);
                             retry_after = tokio::time::Instant::now() + Duration::from_secs(delay.min(30));
                             debug!(%error, "T3 Code snapshot unavailable");
-                            shared.lock().await.set_adapter_runtime(
+                            let mut state = shared.lock().await;
+                            state.set_internal_capabilities(T3_OWNER, AdapterCapabilities::default());
+                            state.set_adapter_runtime(
                                 "t3code",
                                 AdapterConnectionState::Connecting,
-                                capabilities(),
+                                AdapterCapabilities::default(),
                                 "Reconnecting to the paired T3 Code environment…",
                             );
                         }
@@ -389,6 +555,9 @@ pub fn spawn(
                 }
                 Some(message) = action_rx.recv() => {
                     let ServerMessage::Action { session_id, action } = message else { continue };
+                    if verified_contract != Some(Contract::Legacy) {
+                        continue;
+                    }
                     let Some(active) = credential.as_ref() else { continue };
                     let Some(thread) = runtime.get(&session_id).cloned() else { continue };
                     if let Err(error) = dispatch_action(
@@ -413,10 +582,10 @@ enum T3HttpError {
 
 async fn fetch_descriptor(
     client: &reqwest::Client,
-    credential: &T3Credential,
+    base: &Url,
 ) -> Result<EnvironmentDescriptor, String> {
-    let url = Url::parse(&credential.http_base_url)
-        .and_then(|base| base.join(".well-known/t3/environment"))
+    let url = base
+        .join(".well-known/t3/environment")
         .map_err(|error| error.to_string())?;
     client
         .get(url)
@@ -430,7 +599,7 @@ async fn fetch_descriptor(
         .map_err(|error| error.to_string())
 }
 
-fn contract_is_supported(server_version: &str) -> bool {
+fn legacy_version_is_supported(server_version: &str) -> bool {
     SUPPORTED_SERVER_VERSIONS.iter().any(|base| {
         server_version == *base
             || server_version
@@ -442,13 +611,18 @@ fn contract_is_supported(server_version: &str) -> bool {
 async fn fetch_shell(
     client: &reqwest::Client,
     credential: &T3Credential,
+    contract: Contract,
 ) -> Result<ShellSnapshot, T3HttpError> {
     let url = Url::parse(&credential.http_base_url)
         .and_then(|base| base.join("api/orchestration/shell"))
         .map_err(|error| T3HttpError::Other(error.to_string()))?;
-    let response = client
-        .get(url)
-        .bearer_auth(&credential.bearer_token)
+    let mut request = client.get(url).bearer_auth(&credential.bearer_token);
+    if contract == Contract::V2Shell {
+        request = request
+            .header(V2_PROTOCOL_HEADER, "2")
+            .query(&[("omitIdleSubagents", "1"), ("omitOlderSettled", "1")]);
+    }
+    let response = request
         .send()
         .await
         .map_err(|error| T3HttpError::Other(error.to_string()))?;
@@ -458,18 +632,33 @@ async fn fetch_shell(
     ) {
         return Err(T3HttpError::Unauthorized);
     }
-    response
+    let response = response
         .error_for_status()
-        .map_err(|error| T3HttpError::Other(error.to_string()))?
-        .json()
-        .await
-        .map_err(|error| T3HttpError::Other(error.to_string()))
+        .map_err(|error| T3HttpError::Other(error.to_string()))?;
+    match contract {
+        Contract::Legacy => response.json().await,
+        Contract::V2Shell => {
+            response
+                .json::<V2ShellSnapshot>()
+                .await
+                .map(|snapshot| ShellSnapshot {
+                    threads: snapshot
+                        .threads
+                        .into_iter()
+                        .map(ThreadShell::from)
+                        .collect(),
+                })
+        }
+    }
+    .map_err(|error| T3HttpError::Other(error.to_string()))
 }
 
 async fn apply_snapshot(
     shared: &Arc<Mutex<DaemonState>>,
     snapshot: ShellSnapshot,
     runtime: &mut HashMap<String, RuntimeThread>,
+    contract: Contract,
+    environment: EnvironmentCapabilities,
 ) {
     let mut state = shared.lock().await;
     let incoming: HashSet<String> = snapshot
@@ -505,17 +694,53 @@ async fn apply_snapshot(
         }
         runtime.insert(id, RuntimeThread { shell: thread });
     }
+    let capabilities = contract.capabilities();
+    state.set_internal_capabilities(T3_OWNER, capabilities.clone());
     state.set_adapter_runtime(
         "t3code",
         AdapterConnectionState::Limited,
-        capabilities(),
-        "Paired lifecycle, approvals, interrupt, and native thread focus are ready. Effort remains disabled until T3 advertises provider option descriptors.",
+        capabilities,
+        match contract {
+            Contract::Legacy => environment_diagnostic(environment),
+            Contract::V2Shell => "Paired lifecycle monitoring is ready. Hardware commands are unavailable with this server protocol.".into(),
+        },
     );
+}
+
+/// Report what the paired environment advertises, not just what we drive.
+///
+/// `capabilities()` deliberately stays the set `dispatch_action` implements. But
+/// the environment now advertises thread-lifecycle surfaces (settle / snooze)
+/// that Microbridge has no lever for yet, and silently omitting them makes the
+/// card read as though T3 offers nothing more. Naming them keeps the card
+/// truthful and records what a future lever would bind to.
+fn environment_diagnostic(environment: EnvironmentCapabilities) -> String {
+    let mut unwired = Vec::new();
+    if environment.thread_settlement {
+        unwired.push("settle");
+    }
+    if environment.thread_snooze {
+        unwired.push("snooze");
+    }
+    let mut diagnostic = String::from(
+        "Paired lifecycle, approvals, interrupt, and native thread focus are ready. \
+         Effort remains disabled until T3 advertises provider option descriptors.",
+    );
+    if !unwired.is_empty() {
+        diagnostic.push_str(&format!(
+            " This environment also advertises thread {} — not yet bound to a key.",
+            unwired.join(" / ")
+        ));
+    }
+    diagnostic
 }
 
 fn map_state(thread: &ThreadShell) -> AgentState {
     if thread.has_pending_approvals {
         return AgentState::AwaitingApproval;
+    }
+    if let Some(observed) = thread.observed_state {
+        return observed;
     }
     if let Some(turn) = &thread.latest_turn {
         match turn.state.as_str() {
@@ -731,21 +956,155 @@ mod tests {
             session: None,
             has_pending_approvals: true,
             updated_at: "2026-07-18T12:00:00Z".into(),
+            observed_state: None,
         };
         assert_eq!(map_state(&thread), AgentState::AwaitingApproval);
     }
 
+    /// Redacted example from T3 Code 0.0.29-nightly.20260725.899. Older
+    /// descriptors without capabilities still decode.
+    #[test]
+    fn decodes_the_live_environment_descriptor_with_capabilities() {
+        let body = r#"{
+            "environmentId": "00000000-0000-0000-0000-000000000001",
+            "label": "Example Mac",
+            "platform": { "os": "darwin", "arch": "arm64" },
+            "serverVersion": "0.0.29-nightly.20260725.899",
+            "capabilities": {
+                "repositoryIdentity": true,
+                "connectionProbe": true,
+                "threadSettlement": true,
+                "threadSnooze": true,
+                "serverSelfUpdate": "desktop-managed"
+            }
+        }"#;
+        let descriptor: EnvironmentDescriptor = serde_json::from_str(body).unwrap();
+        assert_eq!(descriptor.server_version, "0.0.29-nightly.20260725.899");
+        assert!(legacy_version_is_supported(&descriptor.server_version));
+        assert!(descriptor.capabilities.thread_settlement);
+        assert!(descriptor.capabilities.thread_snooze);
+        assert!(descriptor.capabilities.connection_probe);
+        assert!(descriptor.capabilities.repository_identity);
+
+        // `serverSelfUpdate` is a string, not a bool — unknown keys must not
+        // break decoding, or one new flag takes the whole adapter offline.
+        let legacy: EnvironmentDescriptor =
+            serde_json::from_str(r#"{"environmentId":"e","serverVersion":"0.0.28"}"#).unwrap();
+        assert!(!legacy.capabilities.thread_settlement);
+    }
+
+    #[test]
+    fn diagnostic_names_advertised_but_unwired_surfaces() {
+        let none = environment_diagnostic(EnvironmentCapabilities::default());
+        assert!(!none.contains("also advertises"), "{none}");
+
+        let both = environment_diagnostic(EnvironmentCapabilities {
+            thread_settlement: true,
+            thread_snooze: true,
+            ..Default::default()
+        });
+        assert!(both.contains("thread settle / snooze"), "{both}");
+        // Reading a capability from the descriptor must never be mistaken for
+        // implementing the lever: T3 exposes no effort concept, and thread
+        // creation needs a project + model registry we do not have.
+        assert!(!capabilities().reasoning_effort);
+        assert!(!capabilities().new_session);
+    }
+
     #[test]
     fn pins_the_supported_t3_contract_version() {
-        assert!(contract_is_supported("0.0.28"));
-        assert!(contract_is_supported("0.0.28-nightly.1"));
-        assert!(contract_is_supported("0.0.29"));
-        assert!(contract_is_supported("0.0.29-nightly.20260720.859"));
-        assert!(!contract_is_supported("0.0.27"));
-        assert!(!contract_is_supported("0.0.30"));
-        assert!(!contract_is_supported("0.0.290"));
-        assert!(!contract_is_supported("0.0.29-beta.1"));
+        assert!(legacy_version_is_supported("0.0.28"));
+        assert!(legacy_version_is_supported("0.0.28-nightly.1"));
+        assert!(legacy_version_is_supported("0.0.29"));
+        assert!(legacy_version_is_supported("0.0.29-nightly.20260720.859"));
+        assert!(!legacy_version_is_supported("0.0.27"));
+        assert!(!legacy_version_is_supported("0.0.30"));
+        assert!(!legacy_version_is_supported("0.0.290"));
+        assert!(!legacy_version_is_supported("0.0.29-beta.1"));
         assert_eq!(PINNED_CONTRACT_COMMIT.len(), 40);
+    }
+
+    #[test]
+    fn the_current_nightly_requires_its_verified_protocol_version() {
+        for (version, protocol, expected) in [
+            (V2_SERVER_VERSION, Some(2), Some(Contract::V2Shell)),
+            (V2_SERVER_VERSION, None, None),
+            (V2_SERVER_VERSION, Some(3), None),
+            ("0.1.15-nightly.1", Some(2), None),
+            ("0.0.29", None, Some(Contract::Legacy)),
+        ] {
+            let descriptor = EnvironmentDescriptor {
+                server_version: version.into(),
+                environment_id: "local-test".into(),
+                orchestration_protocol_version: protocol,
+                capabilities: EnvironmentCapabilities::default(),
+            };
+            assert_eq!(descriptor.contract(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn modern_shell_requests_versioned_lifecycle_without_enabling_controls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let response = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 512];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with(
+                "GET /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1 HTTP/1.1\r\n"
+            ));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("\r\nx-t3-orchestration-protocol: 2\r\n"));
+            let body = r#"{"threads":[
+                {"id":"running", "title":"Test run", "status":"running",
+                 "pendingRuntimeRequest":{"kind":"command"},
+                 "updatedAt":"2026-12-04T10:00:00.000Z"},
+                {"id":"prompt", "title":"Test question", "status":"waiting",
+                 "pendingRuntimeRequest":{"kind":"user_input"},
+                 "updatedAt":"2026-12-04T10:00:00.000Z"},
+                {"id":"failed", "title":"Test failure", "status":"failed",
+                 "pendingRuntimeRequest":null,
+                 "updatedAt":"2026-12-04T10:00:00.000Z"}]}"#;
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len(),
+            ).as_bytes()).await.unwrap();
+        });
+
+        let credential = T3Credential {
+            http_base_url: format!("http://{address}/"),
+            bearer_token: "fixture-only".into(),
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let snapshot = fetch_shell(&client, &credential, Contract::V2Shell)
+            .await
+            .unwrap_or_else(|_| panic!("modern shell snapshot should decode"));
+        response.await.unwrap();
+        let states: Vec<_> = snapshot.threads.iter().map(map_state).collect();
+        assert_eq!(
+            states,
+            [
+                AgentState::AwaitingApproval,
+                AgentState::Idle,
+                AgentState::Error
+            ]
+        );
+        assert_eq!(
+            Contract::V2Shell.capabilities(),
+            AdapterCapabilities::lifecycle_only()
+        );
     }
 
     #[tokio::test]
@@ -758,6 +1117,7 @@ mod tests {
             session: None,
             has_pending_approvals: false,
             updated_at: "2026-07-18T12:00:00Z".into(),
+            observed_state: None,
         };
         let credential = T3Credential {
             http_base_url: "https://t3.example.test/".into(),
