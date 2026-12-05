@@ -15,7 +15,7 @@ permissions:
 jobs:
   changes:
     name: changes
-    runs-on: namespace-profile-vig
+    runs-on: ubuntu-latest
     outputs:
       macos: ${{ steps.filter.outputs.macos }}
     steps:

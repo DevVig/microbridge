@@ -15,7 +15,7 @@ jobs:
       github.event.pull_request.merged == true &&
       github.event.pull_request.base.ref == 'main' &&
       startsWith(github.event.pull_request.head.ref, 'chore/brew-v')
-    runs-on: namespace-profile-vig
+    runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
@@ -123,7 +123,7 @@ jobs:
   promote:
     name: promote verified release
     needs: [resolve, public-install]
-    runs-on: namespace-profile-vig
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
